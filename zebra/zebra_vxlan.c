@@ -1094,9 +1094,9 @@ static int zevpn_build_vni_hash_table(struct zebra_if *zif,
 			zevpn_vxlan_if_set(zevpn, ifp, true /* set */);
 			br_if = zif->brslave_info.br_if;
 			zevpn_bridge_if_set(zevpn, br_if, true /* set */);
+			zevpn->vid = vnip->access_vlan;
 			vlan_if = zvni_map_to_svi(vnip->access_vlan, br_if);
 			if (vlan_if) {
-				zevpn->vid = vnip->access_vlan;
 				zevpn->svi_if = vlan_if;
 				zevpn->vrf_id = vlan_if->vrf->vrf_id;
 				zl3vni = zl3vni_from_vrf(vlan_if->vrf->vrf_id);

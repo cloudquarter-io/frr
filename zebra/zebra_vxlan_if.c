@@ -471,9 +471,9 @@ static int zebra_vxlan_if_add_vni(struct interface *ifp,
 		zevpn_vxlan_if_set(zevpn, ifp, true /* set */);
 		br_if = zif->brslave_info.br_if;
 		zevpn_bridge_if_set(zevpn, br_if, true /* set */);
+		zevpn->vid = vnip->access_vlan;
 		vlan_if = zvni_map_to_svi(vnip->access_vlan, br_if);
 		if (vlan_if) {
-			zevpn->vid = vnip->access_vlan;
 			zevpn->svi_if = vlan_if;
 			zevpn->vrf_id = vlan_if->vrf->vrf_id;
 			zl3vni = zl3vni_from_vrf(vlan_if->vrf->vrf_id);
@@ -554,6 +554,15 @@ static int zebra_vxlan_if_add_update_vni(struct zebra_if *zif,
 
 	} else {
 		int ret;
+
+		/* The kernel sends the whole VLAN-VNI table of the device on
+		 * every change to it. A VNI whose access VLAN is the one
+		 * already mapped did not change: leave it alone.
+		 */
+		if (zebra_evpn_vl_vxl_mapped(vni->access_vlan, vni->vni, zif)) {
+			zebra_vxlan_vni_free(old_vni);
+			return 0;
+		}
 
 		ret = zebra_evpn_vl_vxl_bridge_lookup(vni->access_vlan, zif);
 		/* Here ret value 0 implied bridge vlan mapping is not present

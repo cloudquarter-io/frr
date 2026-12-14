@@ -757,6 +757,23 @@ int zebra_evpn_vl_vxl_bridge_lookup(uint16_t vid, struct zebra_if *vxlan_zif)
 	return 1;
 }
 
+/* Whether the VxLAN_IF's bridge already maps the access VLAN to the VNI */
+bool zebra_evpn_vl_vxl_mapped(uint16_t vid, vni_t vni_id, struct zebra_if *vxlan_zif)
+{
+	struct interface *br_if;
+	struct zebra_evpn_access_bd *acc_bd;
+
+	if (!vid || !vni_id)
+		return false;
+
+	br_if = vxlan_zif->brslave_info.br_if;
+	if (!br_if)
+		return false;
+
+	acc_bd = zebra_evpn_acc_vl_find(vid, br_if);
+
+	return acc_bd && acc_bd->vni == vni_id && acc_bd->vxlan_zif == vxlan_zif;
+}
 
 /* handle VLAN->VxLAN_IF association */
 void zebra_evpn_vl_vxl_ref(uint16_t vid, vni_t vni_id,
