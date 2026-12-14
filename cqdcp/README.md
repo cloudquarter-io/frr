@@ -75,6 +75,21 @@ bfdd itself (re)connects. The branch closes it with:
    come up once the socket appears; it fails on the stock package and passes
    on the build.
 
+FRR 10.7.1 also takes every VNI of a single VXLAN device through a change
+of access VLAN each time the kernel reports the device's VLAN table, which
+it does on any change to it (a VLAN or a VLAN-VNI mapping added or removed
+for another VNI): each L3VNI is deleted from bgpd and added again, so its
+VRF's type-5 routes are withdrawn and re-advertised and its EVPN routes
+unimported and imported again, and routes can leave the kernel for the time
+in between. The branch closes it with:
+
+8. `zebra: leave a VNI alone when its VLAN mapping did not change` — on a
+   VLAN table update of the device, a VNI whose access VLAN is the one
+   already mapped is skipped, as the per-VNI device model already does.
+9. The topotest `bgp_evpn_svd_vlan_unchanged`: mapping and unmapping another
+   VNI on the device must send bgpd notifications for that VNI only; it
+   fails on the stock package and passes on the build.
+
 ## Build, proof and publication
 
 `.github/workflows/cqdcp-packages.yaml` runs on every push to a `cqdcp/**`
