@@ -90,6 +90,25 @@ in between. The branch closes it with:
    VNI on the device must send bgpd notifications for that VNI only; it
    fails on the stock package and passes on the build.
 
+FRR 10.7.1 also moves a route to another kernel nexthop group whenever the
+route's nexthops change, and the kernel then picks a nexthop again for every
+flow of the route. For an address several hosts announce (a cluster's API
+address, announced by each control plane), an open connection can land on
+another host while the one it was on still announces the address, and that
+host resets it. This one is a feature, not a backport: no upstream release
+ends its carry, and it is rebased onto every series. The branch adds:
+
+10. `zebra: keep a route's flows on their nexthops when its nexthops change`
+    — the command `zebra nexthop-group resilient prefix <prefix>`: a route
+    under the prefix is installed on a resilient kernel group of its own,
+    replaced in place when its nexthops change, each nexthop listed twice
+    (`doc/user/zebra.rst` says what it keeps and what it does not). Off
+    unless configured.
+11. The topotest `zebra_resilient_route_group`: the route's group in the
+    kernel and its entries, and its buckets in use across a nexthop joining
+    and leaving; it fails on the stock package, which has no such command,
+    and passes on the build.
+
 ## Build, proof and publication
 
 `.github/workflows/cqdcp-packages.yaml` runs on every push to a `cqdcp/**`
@@ -138,7 +157,5 @@ that qualified it.
    `FRR10_IMAGE` built from the new packages), then pin the digest in each
    region's `evpn.frr.packagesImage` and run the fleet upgrade.
 
-When an upstream release carries every fix, the branch for that series needs
-no fix commits: publish it anyway if the gateways should run it pinned, or
-set `evpn.frr.packagesImage` empty and let the substrates install
-frr-stable's qualified series.
+When an upstream release carries every fix, the branch for that series
+carries the feature alone: the stock series does not have its command.
