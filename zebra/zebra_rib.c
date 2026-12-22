@@ -33,6 +33,7 @@
 #include "lib/termtable.h"
 
 #include "zebra/zebra_router.h"
+#include "zebra/zebra_resilient.h"
 #include "zebra/connected.h"
 #include "zebra/debug.h"
 #include "zebra/interface.h"
@@ -991,6 +992,7 @@ int rib_gc_dest(struct route_node *rn)
 
 	dest->rnode = NULL;
 	rnh_list_fini(&dest->nht);
+	zebra_resilient_dest_fini(&dest->resilient);
 	XFREE(MTYPE_RIB_DEST, dest);
 	rn->info = NULL;
 
@@ -1022,6 +1024,7 @@ void zebra_node_info_cleanup(struct route_node *node)
 		hook_call(rib_shutdown, node);
 
 		rnh_list_fini(&dest->nht);
+		zebra_resilient_dest_fini(&dest->resilient);
 		XFREE(MTYPE_RIB_DEST, node->info);
 	}
 }
@@ -4980,6 +4983,7 @@ void rib_sweep_route(struct event *t)
 
 	zebra_router_sweep_route();
 	zebra_router_sweep_nhgs();
+	zebra_resilient_sweep();
 	zebra_evpn_stale_entries_cleanup(zrouter.startup_time);
 }
 

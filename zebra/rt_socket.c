@@ -351,6 +351,11 @@ int kernel_neigh_register(vrf_id_t vrf_id, struct zserv *client, bool reg)
 	return 0;
 }
 
+bool kernel_route_uses_nexthop_id(void)
+{
+	return false;
+}
+
 int kernel_neigh_update(int add, int ifindex, void *addr, char *lla, int llalen,
 			ns_id_t ns_id, uint8_t family, bool permanent)
 {

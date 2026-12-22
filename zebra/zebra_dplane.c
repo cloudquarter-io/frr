@@ -20,6 +20,7 @@
 #include "zebra/netconf_netlink.h"
 #include "zebra/zebra_router.h"
 #include "zebra/zebra_dplane.h"
+#include "zebra/zebra_resilient.h"
 #include "zebra/zebra_vxlan_private.h"
 #include "zebra/zebra_mpls.h"
 #include "zebra/rt.h"
@@ -140,6 +141,9 @@ struct dplane_route_info {
 
 	/* Nexthop hash entry info */
 	struct dplane_nexthop_info nhe;
+
+	/* The route's own resilient kernel group, if it has one */
+	struct zebra_resilient_op resilient;
 
 	/* Nexthops */
 	uint32_t zd_nhg_id;
@@ -462,6 +466,8 @@ struct zebra_dplane_ctx {
 	int zd_flags;
 
 	bool zd_is_update;
+	/* An install or delete that holds a second sequence number too */
+	bool zd_spare_seq;
 
 	uint32_t zd_seq;
 	uint32_t zd_old_seq;
@@ -810,6 +816,8 @@ static void dplane_ctx_free_internal(struct zebra_dplane_ctx *ctx)
 	case DPLANE_OP_SYS_ROUTE_ADD:
 	case DPLANE_OP_SYS_ROUTE_DELETE:
 	case DPLANE_OP_ROUTE_NOTIFY:
+
+		zebra_resilient_op_fini(&ctx->u.rinfo.resilient);
 
 		/* Free allocated nexthops */
 		if (ctx->u.rinfo.zd_ng.nexthop) {
@@ -1353,6 +1361,20 @@ const struct prefix *dplane_ctx_get_src(const struct zebra_dplane_ctx *ctx)
 	} else {
 		return &(ctx->u.rinfo.zd_src);
 	}
+}
+
+bool dplane_ctx_has_spare_seq(const struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return ctx->zd_is_update || ctx->zd_spare_seq;
+}
+
+struct zebra_resilient_op *dplane_ctx_get_resilient(struct zebra_dplane_ctx *ctx)
+{
+	DPLANE_CTX_VALID(ctx);
+
+	return &ctx->u.rinfo.resilient;
 }
 
 bool dplane_ctx_is_update(const struct zebra_dplane_ctx *ctx)
@@ -4834,6 +4856,25 @@ dplane_route_update_internal(struct route_node *rn,
 	/* Init context with info from zebra data structs */
 	ret = dplane_ctx_route_init(ctx, op, rn, re);
 	if (ret == AOK) {
+		struct zebra_resilient_op *rop = &ctx->u.rinfo.resilient;
+
+		zebra_resilient_route_op(rn, re, op, rop);
+
+#ifdef HAVE_NETLINK
+		/*
+		 * The kernel nexthop messages of the route's resilient group
+		 * go with the route's own, their results ignored as an
+		 * update's first message is: an install or a delete takes
+		 * the sequence number after its own for them too.
+		 */
+		if (!ctx->zd_is_update && (rop->gid || rop->del_count)) {
+			struct zebra_vrf *zvrf = vrf_info_lookup(re->vrf_id);
+
+			ctx->zd_spare_seq = true;
+			zvrf->zns->netlink_dplane_out.seq++;
+		}
+#endif /* HAVE_NETLINK */
+
 		/* Capture some extra info for update case
 		 * where there's a different 'old' route.
 		 */
@@ -7747,7 +7788,8 @@ static int kernel_dplane_process_func(struct zebra_dplane_provider *prov)
 		if (zebra_nhg_kernel_nexthops_enabled() &&
 		    dplane_ctx_get_op(ctx) == DPLANE_OP_ROUTE_UPDATE &&
 		    dplane_ctx_get_old_nhe_id(ctx) == dplane_ctx_get_nhe_id(ctx) &&
-		    dplane_ctx_get_old_type(ctx) == dplane_ctx_get_type(ctx)) {
+		    dplane_ctx_get_old_type(ctx) == dplane_ctx_get_type(ctx) &&
+		    !ctx->u.rinfo.resilient.gid && !ctx->u.rinfo.resilient.del_count) {
 			if (IS_ZEBRA_DEBUG_DPLANE_DETAIL)
 				zlog_debug("%s: %pFX Route Update with same nexthop group as old, Marking success",
 					   __func__, dplane_ctx_get_dest(ctx));

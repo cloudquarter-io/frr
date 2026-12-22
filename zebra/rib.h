@@ -217,6 +217,8 @@ struct meta_queue {
 	_Atomic uint32_t max_re_subq[MQ_SIZE]; /* Max RE in sub queue */
 };
 
+struct zebra_resilient;
+
 /*
  * Structure that represents a single destination (prefix).
  */
@@ -254,6 +256,11 @@ typedef struct rib_dest_t_ {
 	 */
 	TAILQ_ENTRY(rib_dest_t_) fpm_q_entries;
 
+	/*
+	 * The kernel group the installed route is on when its prefix is
+	 * configured resilient (zebra_resilient.h), else NULL.
+	 */
+	struct zebra_resilient *resilient;
 } rib_dest_t;
 
 DECLARE_LIST(rnh_list, struct rnh, rnh_list_item);

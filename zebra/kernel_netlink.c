@@ -1210,7 +1210,7 @@ static int nl_batch_read_resp(struct nl_batch *bth, struct nlsock *nl)
 			 * 'update' context objects take two consecutive
 			 * sequence numbers.
 			 */
-			if (dplane_ctx_is_update(ctx) &&
+			if (dplane_ctx_has_spare_seq(ctx) &&
 			    dplane_ctx_get_ns(ctx)->seq + 1 == seq) {
 				/*
 				 * This is the situation where we get a response
@@ -1235,14 +1235,30 @@ static int nl_batch_read_resp(struct nl_batch *bth, struct nlsock *nl)
 		}
 
 		if (ignore_msg) {
+			const struct nlmsgerr *nlerr = (const struct nlmsgerr *)NLMSG_DATA(h);
+			int err;
+
+			/*
+			 * The kernel removes a nexthop with its device and a
+			 * group with its last nexthop: the deletion of one
+			 * that is gone has nothing to report.
+			 */
+			if (h->nlmsg_type == NLMSG_ERROR &&
+			    h->nlmsg_len >= NLMSG_LENGTH(sizeof(*nlerr)) &&
+			    nlerr->msg.nlmsg_type == RTM_DELNEXTHOP && nlerr->error == -ENOENT) {
+				if (IS_ZEBRA_DEBUG_KERNEL)
+					zlog_debug("%s: nexthop of seq=%u already gone from the kernel",
+						   __func__, h->nlmsg_seq);
+				continue;
+			}
+
 			/*
 			 * If we ignore the message due to an update
 			 * above we should still fricking decode the
 			 * message for our operator to understand
 			 * what is going on
 			 */
-			int err = netlink_parse_error(nl, h, bth->zns->is_cmd,
-						      false);
+			err = netlink_parse_error(nl, h, bth->zns->is_cmd, false);
 
 			zlog_debug("%s: netlink error message seq=%d %d",
 				   __func__, h->nlmsg_seq, err);

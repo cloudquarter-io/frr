@@ -63,6 +63,12 @@ extern enum zebra_dplane_result kernel_tc_update(struct zebra_dplane_ctx *ctx);
 
 #endif /* !HAVE_NETLINK */
 
+/*
+ * Whether the kernel is given a route's nexthops as the id of a nexthop
+ * object: false where it is given the nexthops themselves.
+ */
+extern bool kernel_route_uses_nexthop_id(void);
+
 extern int kernel_neigh_update(int cmd, int ifindex, void *addr, char *lla,
 			       int llalen, ns_id_t ns_id, uint8_t family,
 			       bool permanent);

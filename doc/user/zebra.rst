@@ -350,6 +350,48 @@ the default route.
    before removing it from the system if the nexthop group is no longer
    being used.  The default time is 180 seconds.
 
+.. clicmd:: zebra nexthop-group resilient prefix <A.B.C.D/M|X:X::X:X/M>
+
+   Keep a flow on its nexthop when the nexthops of a route change, for every
+   route under the prefix, in every VRF. The command can be given once per
+   prefix.
+
+   zebra installs a route on a kernel nexthop group that it shares between
+   the routes with the same nexthops. A route whose nexthops change is moved
+   to another group, and the kernel then picks a nexthop again for every flow
+   of the route: a flow can land on another nexthop although the one it was
+   on is still in the route, which breaks a connection whose other end is
+   reached through that nexthop only (several hosts announcing one address).
+
+   A route under a configured prefix is installed on a kernel group of its
+   own, of the resilient kind (1024 buckets, idle timer 120 seconds,
+   unbalanced timer 0), and zebra replaces that group in place when the
+   route's nexthops change. The kernel then gives a nexthop that joins only
+   the buckets no packet used for the idle time, and moves the buckets of a
+   nexthop that left and no other. Each nexthop is listed twice in the group,
+   as two kernel nexthops: for an IPv4 route the kernel records the use of a
+   bucket only in a group of more than one entry, and a route of one nexthop
+   needs that record when a second one joins.
+
+   What it does not keep: a flow whose nexthop leaves the route; a flow that
+   sends nothing for the idle time while a nexthop that joined has fewer
+   buckets than its share; the flows of a route at the moment it goes onto
+   its group (the command is configured, or zebra starts) or off it.
+
+   A route is installed the usual way while it has a nexthop without a
+   gateway and an interface, or with labels, a segment list or a backup;
+   nexthops of unequal weight; an IPv4 gateway for an IPv6 route; more than
+   512 nexthops. So is a route with a source prefix, a route whose nexthop
+   group is owned by a daemon, and every route when zebra does not give the
+   kernel a route's nexthops as a nexthop id.
+
+   The group and its nexthops are the kernel's ``nhid`` of the route
+   (``ip route show``, ``ip nexthop show``); ``show nexthop-group rib`` does
+   not list them, and ``show ip route`` keeps showing the group zebra
+   resolved the route to. Linux only, kernel 5.13 or later (the first with
+   groups of this kind). The routes an earlier zebra left on such groups
+   leave the kernel when zebra starts, until they are announced again.
+
 .. clicmd:: ip nht resolve-via-default
 
    Allow IPv4 nexthop tracking to resolve via the default route. This parameter

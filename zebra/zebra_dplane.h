@@ -519,6 +519,14 @@ const struct prefix *dplane_ctx_get_src(const struct zebra_dplane_ctx *ctx);
 void dplane_ctx_set_src(struct zebra_dplane_ctx *ctx, const struct prefix *src);
 
 bool dplane_ctx_is_update(const struct zebra_dplane_ctx *ctx);
+/*
+ * Does the context hold the sequence number after its own, for messages
+ * whose results are ignored?
+ */
+bool dplane_ctx_has_spare_seq(const struct zebra_dplane_ctx *ctx);
+/* The resilient group of a route operation (zebra_resilient.h) */
+struct zebra_resilient_op;
+struct zebra_resilient_op *dplane_ctx_get_resilient(struct zebra_dplane_ctx *ctx);
 uint32_t dplane_ctx_get_seq(const struct zebra_dplane_ctx *ctx);
 uint32_t dplane_ctx_get_old_seq(const struct zebra_dplane_ctx *ctx);
 void dplane_ctx_set_vrf(struct zebra_dplane_ctx *ctx, vrf_id_t vrf);

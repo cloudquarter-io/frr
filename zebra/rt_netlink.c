@@ -65,6 +65,7 @@
 #include "zebra/kernel_netlink.h"
 #include "zebra/rt_netlink.h"
 #include "zebra/zebra_nhg.h"
+#include "zebra/zebra_resilient.h"
 #include "zebra/zebra_mroute.h"
 #include "zebra/zebra_vxlan.h"
 #include "zebra/zebra_errors.h"
@@ -144,6 +145,11 @@ static bool kernel_nexthops_supported(void)
 {
 	return (supports_nh && !vrf_is_backend_netns()
 		&& zebra_nhg_kernel_nexthops_enabled());
+}
+
+bool kernel_route_uses_nexthop_id(void)
+{
+	return kernel_nexthops_supported();
 }
 
 /*
@@ -1182,6 +1188,20 @@ static int netlink_route_change_read_unicast_internal(struct nlmsghdr *h,
 	}
 
 	netlink_parse_rtattr(tb, RTA_MAX, RTM_RTA(rtm), len);
+
+	/*
+	 * A route a zebra before this one left on a resilient group of its
+	 * own: this zebra holds no nexthop group of that id to read the route
+	 * with, and the kernel removes the route when the startup sweep
+	 * deletes the group.
+	 */
+	if (startup && tb[RTA_NH_ID] &&
+	    zebra_resilient_kernel_stale(*(uint32_t *)RTA_DATA(tb[RTA_NH_ID]))) {
+		if (IS_ZEBRA_DEBUG_KERNEL)
+			zlog_debug("Route on resilient group %u of an earlier zebra: left to the startup sweep",
+				   *(uint32_t *)RTA_DATA(tb[RTA_NH_ID]));
+		return 0;
+	}
 
 	/*
 	 * Allocate a context object and parse the core parts of the route
@@ -2712,8 +2732,13 @@ ssize_t netlink_route_multipath_msg_encode(int cmd, struct zebra_dplane_ctx *ctx
 			zlog_debug("%s: %pFX nhg_id is %u", __func__, p,
 				   dplane_ctx_get_nhe_id(ctx));
 
-		if (!nl_attr_put32(&req->n, datalen, RTA_NH_ID,
-				   dplane_ctx_get_nhe_id(ctx)))
+		uint32_t nhg_id = dplane_ctx_get_nhe_id(ctx);
+
+		/* A route on a resilient group of its own names that group */
+		if (!fpm && dplane_ctx_get_resilient(ctx)->gid)
+			nhg_id = dplane_ctx_get_resilient(ctx)->gid;
+
+		if (!nl_attr_put32(&req->n, datalen, RTA_NH_ID, nhg_id))
 			return 0;
 
 		/* Have to determine src still */
@@ -3144,6 +3169,13 @@ ssize_t netlink_nexthop_msg_encode(uint16_t cmd,
 	uint16_t encap;
 	struct nlsock *nl =
 		kernel_netlink_nlsock_lookup(dplane_ctx_get_ns_sock(ctx));
+	/*
+	 * A kernel nexthop of a route's resilient group that an earlier zebra
+	 * left is deleted whatever this zebra is set to do with nexthops of
+	 * its own: the route left on it is not one this zebra read.
+	 */
+	bool sweep = (cmd == RTM_DELNEXTHOP && type == ZEBRA_ROUTE_NHG &&
+		      zebra_resilient_id_space(id));
 
 	if (!id) {
 		flog_err(
@@ -3157,7 +3189,7 @@ ssize_t netlink_nexthop_msg_encode(uint16_t cmd,
 	 * we dont want to install this type of NHG, but FPM may possible to
 	 * handle this.
 	 */
-	if (!fpm && !kernel_nexthops_supported()) {
+	if (!fpm && !sweep && !kernel_nexthops_supported()) {
 		if (IS_ZEBRA_DEBUG_KERNEL || IS_ZEBRA_DEBUG_NHG)
 			zlog_debug(
 				"%s: nhg_id %u (%s): kernel nexthops not supported, ignoring",
@@ -3169,7 +3201,7 @@ ssize_t netlink_nexthop_msg_encode(uint16_t cmd,
 		return 0;
 	}
 
-	if (proto_nexthops_only() && !is_proto_nhg(id, type)) {
+	if (!sweep && proto_nexthops_only() && !is_proto_nhg(id, type)) {
 		if (IS_ZEBRA_DEBUG_KERNEL || IS_ZEBRA_DEBUG_NHG)
 			zlog_debug(
 				"%s: nhg_id %u (%s): proto-based nexthops only, ignoring",
@@ -3422,8 +3454,14 @@ enum netlink_msg_status
 netlink_put_nexthop_update_msg(struct nl_batch *bth,
 			       struct zebra_dplane_ctx *ctx)
 {
-	/* Nothing to do if the kernel doesn't support nexthop objects */
-	if (!kernel_nexthops_supported())
+	/*
+	 * Nothing to do if the kernel doesn't support nexthop objects, but
+	 * for the kernel nexthops an earlier zebra left (the encoder says why).
+	 */
+	if (!kernel_nexthops_supported() &&
+	    !(dplane_ctx_get_op(ctx) == DPLANE_OP_NH_DELETE &&
+	      dplane_ctx_get_nhe_type(ctx) == ZEBRA_ROUTE_NHG &&
+	      zebra_resilient_id_space(dplane_ctx_get_nhe_id(ctx))))
 		return FRR_NETLINK_SUCCESS;
 
 	return netlink_batch_add_msg(bth, ctx, netlink_nexthop_msg_encoder,
@@ -3442,6 +3480,164 @@ static ssize_t netlink_delroute_msg_encoder(struct zebra_dplane_ctx *ctx,
 {
 	return netlink_route_multipath_msg_encode(RTM_DELROUTE, ctx, buf,
 						  buflen, false, false, false);
+}
+
+/*
+ * One kernel nexthop message of a route's resilient group
+ * (zebra_resilient.h), picked by the operation's cursor: each nexthop of the
+ * route as ZEBRA_RESILIENT_COPIES kernel nexthops, then the group that lists
+ * them all. Every message replaces what the id holds, so the group changes in
+ * place and keeps its buckets.
+ */
+static ssize_t netlink_resilient_add_msg_encoder(struct zebra_dplane_ctx *ctx, void *buf,
+						 size_t buflen)
+{
+	const struct zebra_resilient_op *rop = dplane_ctx_get_resilient(ctx);
+	uint16_t members = rop->count * ZEBRA_RESILIENT_COPIES;
+	struct {
+		struct nlmsghdr n;
+		struct nhmsg nhm;
+		char buf[];
+	} *req = buf;
+
+	if (buflen < sizeof(*req))
+		return 0;
+
+	memset(req, 0, sizeof(*req));
+
+	req->n.nlmsg_len = NLMSG_LENGTH(sizeof(struct nhmsg));
+	req->n.nlmsg_flags = NLM_F_CREATE | NLM_F_REPLACE | NLM_F_REQUEST;
+	req->n.nlmsg_type = RTM_NEWNEXTHOP;
+	req->nhm.nh_protocol = RTPROT_ZEBRA;
+
+	if (rop->cursor < members) {
+		const struct zebra_resilient_leg *leg = &rop->legs[rop->cursor / ZEBRA_RESILIENT_COPIES];
+		uint32_t id = leg->id[rop->cursor % ZEBRA_RESILIENT_COPIES];
+
+		req->nhm.nh_family = leg->family;
+		if (leg->onlink)
+			req->nhm.nh_flags |= RTNH_F_ONLINK;
+
+		if (!nl_attr_put32(&req->n, buflen, NHA_ID, id))
+			return 0;
+		if (leg->family == AF_INET) {
+			if (!nl_attr_put(&req->n, buflen, NHA_GATEWAY, &leg->gate.ipv4,
+					 IPV4_MAX_BYTELEN))
+				return 0;
+		} else if (!nl_attr_put(&req->n, buflen, NHA_GATEWAY, &leg->gate.ipv6,
+					IPV6_MAX_BYTELEN))
+			return 0;
+		if (!nl_attr_put32(&req->n, buflen, NHA_OIF, leg->ifindex))
+			return 0;
+
+		if (IS_ZEBRA_DEBUG_KERNEL)
+			zlog_debug("%s: %pFX resilient group %u: nexthop id %u", __func__,
+				   dplane_ctx_get_dest(ctx), rop->gid, id);
+	} else {
+		struct nexthop_grp grp[members];
+		struct rtattr *nest;
+		uint16_t i;
+
+		memset(grp, 0, sizeof(grp));
+		for (i = 0; i < members; i++)
+			grp[i].id = rop->legs[i / ZEBRA_RESILIENT_COPIES]
+					    .id[i % ZEBRA_RESILIENT_COPIES];
+
+		req->nhm.nh_family = AF_UNSPEC;
+
+		if (!nl_attr_put32(&req->n, buflen, NHA_ID, rop->gid))
+			return 0;
+		if (!nl_attr_put(&req->n, buflen, NHA_GROUP, grp, sizeof(grp)))
+			return 0;
+		if (!nl_attr_put16(&req->n, buflen, NHA_GROUP_TYPE, NEXTHOP_GRP_TYPE_RES))
+			return 0;
+
+		nest = nl_attr_nest(&req->n, buflen, NHA_RES_GROUP);
+		if (!nest)
+			return 0;
+		if (!nl_attr_put16(&req->n, buflen, NHA_RES_GROUP_BUCKETS, ZEBRA_RESILIENT_BUCKETS))
+			return 0;
+		/* The kernel reads its timers in clock_t: 100 to the second */
+		if (!nl_attr_put32(&req->n, buflen, NHA_RES_GROUP_IDLE_TIMER,
+				   ZEBRA_RESILIENT_IDLE_TIMER * 100))
+			return 0;
+		/* Never move a bucket in use to even the nexthops out */
+		if (!nl_attr_put32(&req->n, buflen, NHA_RES_GROUP_UNBALANCED_TIMER, 0))
+			return 0;
+		nl_attr_nest_end(&req->n, nest);
+
+		if (IS_ZEBRA_DEBUG_KERNEL)
+			zlog_debug("%s: %pFX resilient group %u: %u kernel nexthops", __func__,
+				   dplane_ctx_get_dest(ctx), rop->gid, members);
+	}
+
+	return NLMSG_ALIGN(req->n.nlmsg_len);
+}
+
+/* The deletion of one kernel nexthop, or group, a route's resilient group no longer uses */
+static ssize_t netlink_resilient_del_msg_encoder(struct zebra_dplane_ctx *ctx, void *buf,
+						 size_t buflen)
+{
+	const struct zebra_resilient_op *rop = dplane_ctx_get_resilient(ctx);
+	struct {
+		struct nlmsghdr n;
+		struct nhmsg nhm;
+		char buf[];
+	} *req = buf;
+
+	if (buflen < sizeof(*req))
+		return 0;
+
+	memset(req, 0, sizeof(*req));
+
+	req->n.nlmsg_len = NLMSG_LENGTH(sizeof(struct nhmsg));
+	req->n.nlmsg_flags = NLM_F_REQUEST;
+	req->n.nlmsg_type = RTM_DELNEXTHOP;
+	req->nhm.nh_family = AF_UNSPEC;
+
+	if (!nl_attr_put32(&req->n, buflen, NHA_ID, rop->del_ids[rop->cursor]))
+		return 0;
+
+	if (IS_ZEBRA_DEBUG_KERNEL)
+		zlog_debug("%s: %pFX resilient group: delete id %u", __func__,
+			   dplane_ctx_get_dest(ctx), rop->del_ids[rop->cursor]);
+
+	return NLMSG_ALIGN(req->n.nlmsg_len);
+}
+
+/*
+ * The kernel nexthop messages of a route operation whose route is on a
+ * resilient group of its own, or is leaving one. Their results are not
+ * waited for: the operation's result is that of the route's own message, the
+ * last one sent for it.
+ *
+ * A route on its group: its nexthops and the group, then the deletion of the
+ * kernel nexthops the group stopped listing. A route leaving its group, for
+ * another or to be deleted: the route's message (CMD, 0 when the caller has
+ * sent it) once to take the route off the group, then the deletion of the
+ * group and its nexthops; the caller sends the route's message again after
+ * that for its result. The kernel removes a route with the group it is on,
+ * an IPv4 one without telling anyone, so the route leaves the group first.
+ *
+ * Every operation of a route on its group sends all of them again, so one the
+ * kernel refused is sent again with the route's next operation.
+ */
+static void netlink_put_resilient_msgs(struct nl_batch *bth, struct zebra_dplane_ctx *ctx, int cmd)
+{
+	struct zebra_resilient_op *rop = dplane_ctx_get_resilient(ctx);
+	uint16_t msgs = rop->gid ? rop->count * ZEBRA_RESILIENT_COPIES + 1 : 0;
+
+	for (rop->cursor = 0; rop->cursor < msgs; rop->cursor++)
+		netlink_batch_add_msg(bth, ctx, netlink_resilient_add_msg_encoder, true);
+
+	if (!rop->gid && rop->del_count && cmd)
+		netlink_batch_add_msg(bth, ctx,
+				      cmd == RTM_NEWROUTE ? netlink_newroute_msg_encoder
+							  : netlink_delroute_msg_encoder,
+				      true);
+
+	for (rop->cursor = 0; rop->cursor < rop->del_count; rop->cursor++)
+		netlink_batch_add_msg(bth, ctx, netlink_resilient_del_msg_encoder, true);
 }
 
 enum netlink_msg_status
@@ -3468,10 +3664,14 @@ netlink_put_route_update_msg(struct nl_batch *bth, struct zebra_dplane_ctx *ctx)
 			 * the kernel the old non-system route
 			 */
 			if (RSYSTEM_ROUTE(dplane_ctx_get_type(ctx))
-			    && !RSYSTEM_ROUTE(dplane_ctx_get_old_type(ctx)))
-				return netlink_batch_add_msg(
-					bth, ctx, netlink_delroute_msg_encoder,
-					true);
+			    && !RSYSTEM_ROUTE(dplane_ctx_get_old_type(ctx))) {
+				enum netlink_msg_status ret;
+
+				ret = netlink_batch_add_msg(bth, ctx,
+							    netlink_delroute_msg_encoder, true);
+				netlink_put_resilient_msgs(bth, ctx, 0);
+				return ret;
+			}
 		} else {
 			/*
 			 * So v6 route replace semantics are not in
@@ -3498,8 +3698,12 @@ netlink_put_route_update_msg(struct nl_batch *bth, struct zebra_dplane_ctx *ctx)
 	if (dplane_ctx_get_safi(ctx) == SAFI_MULTICAST)
 		return FRR_NETLINK_SUCCESS;
 
-	if (RSYSTEM_ROUTE(dplane_ctx_get_type(ctx)))
+	if (RSYSTEM_ROUTE(dplane_ctx_get_type(ctx))) {
+		netlink_put_resilient_msgs(bth, ctx, 0);
 		return FRR_NETLINK_SUCCESS;
+	}
+
+	netlink_put_resilient_msgs(bth, ctx, cmd);
 
 	return netlink_batch_add_msg(bth, ctx,
 				     cmd == RTM_NEWROUTE
@@ -3728,6 +3932,11 @@ int netlink_nexthop_change(struct nlmsghdr *h, ns_id_t ns_id, int startup, void 
 		 * the sweep can uninstall them via the standard cleanup path.
 		 */
 	}
+
+	/* A nexthop of a route's resilient group is not a nexthop group of zebra's */
+	if (nhm->nh_protocol == RTPROT_ZEBRA &&
+	    zebra_resilient_kernel_nexthop(id, !!tb[NHA_GROUP], !!startup))
+		return 0;
 
 	family = nhm->nh_family;
 	afi = family2afi(family);

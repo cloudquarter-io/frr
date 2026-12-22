@@ -14,6 +14,7 @@
 #include "zebra_vxlan.h"
 #include "zebra_mlag.h"
 #include "zebra_nhg.h"
+#include "zebra/zebra_resilient.h"
 #include "zebra_neigh.h"
 #include "zebra/zebra_tc.h"
 #include "debug.h"
@@ -247,6 +248,8 @@ void zebra_router_terminate(void)
 
 	RB_FOREACH_SAFE (zrt, zebra_router_table_head, &zrouter.tables, tmp)
 		zebra_router_free_table(zrt);
+
+	zebra_resilient_terminate();
 
 	work_queue_free_and_null(&zrouter.ribq);
 	meta_queue_free(zrouter.mq, NULL);
